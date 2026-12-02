@@ -12,6 +12,16 @@ from src.domain.numeric import number
 
 
 SEED = 524
+SPLIT_ATTEMPTS = 32
+
+
+def pair_key(left, right):
+    """Reversed orientations of one comparison are the same unordered pair."""
+    return " ".join(sorted((left, right)))
+
+
+def cross_room_keys(pairs, section_of):
+    return {pair_key(left, right) for left, right in pairs if section_of[left] != section_of[right]}
 
 
 def read_profiles(rows):
@@ -64,6 +74,32 @@ def check_connected(pairs, stands):
             open_nodes.extend(graph[node] - visited)
     if len(visited) != len(stands):
         raise ValueError("The compared stands must form a connected ranking graph.")
+    return True
+
+
+def select_holdout(positions, groups, observed, pairs, stands, section_of):
+    """Reserve unordered pairs for holdout without disconnecting the training graph.
+
+    A rejected split is returned to the pool of unopened reservations and another
+    reservation is drawn. The accepted split still keeps a cross-room holdout pair
+    so the reversal-immune review covers comparisons between the two rehearsal rooms.
+    """
+    splitter = GroupShuffleSplit(n_splits=SPLIT_ATTEMPTS, test_size=.22, random_state=SEED)
+    cross_room = cross_room_keys(pairs, section_of)
+    for train, holdout in splitter.split(positions, groups=groups):
+        try:
+            check_connected([pairs[pos] for pos in train], stands)
+        except ValueError:
+            continue
+        if len(set(observed[train])) != 2:
+            continue
+        holdout_pairs = [pairs[pos] for pos in holdout]
+        if not (cross_room & {pair_key(left, right) for left, right in holdout_pairs}):
+            continue
+        return train, holdout
+    raise ValueError(
+        "No pair holdout kept the training graph connected while retaining a cross-room review pair."
+    )
 
 
 def evaluate(rows, params):
@@ -72,26 +108,25 @@ def evaluate(rows, params):
     stands = sorted(profiles)
     index = {stand: offset for offset, stand in enumerate(stands)}
     pairs = [(r["left_stand"], r["right_stand"]) for r in rows]
-    groups = [" ".join(sorted(pair)) for pair in pairs]
+    groups = [pair_key(left, right) for left, right in pairs]
     if len(set(groups)) < 12:
         raise ValueError("Record at least twelve distinct unordered comparison pairs.")
     positions = np.asarray([(index[left], index[right]) for left, right in pairs])
     observed = np.asarray([r["left_first"] for r in rows])
     check_connected(pairs, stands)
-    splitter = GroupShuffleSplit(n_splits=12, test_size=.22, random_state=SEED)
-    for train, holdout in splitter.split(positions, groups=groups):
-        try:
-            check_connected([pairs[pos] for pos in train], stands)
-        except ValueError:
-            continue
-        if len(set(observed[train])) == 2:
-            break
-    else:
-        raise ValueError("Each stand needs enough distinct partners for a connected pair holdout.")
+    section_of = {stand: profile[0] for stand, profile in profiles.items()}
+    train, holdout = select_holdout(positions, groups, observed, pairs, stands, section_of)
 
     holdout_coefficients = fit(positions[train], observed[train], len(stands), params.shrinkage)
     left, right = positions[holdout].T
     holdout_prob = expit(holdout_coefficients[left] - holdout_coefficients[right])
+    cross_room = cross_room_keys(pairs, section_of)
+    cross_room_holdout = np.asarray([groups[pos] in cross_room for pos in holdout])
+    if not cross_room_holdout.any():
+        raise ValueError("The holdout must contain at least one cross-room comparison pair.")
+    cross_room_log_loss = number(log_loss(
+        observed[holdout][cross_room_holdout], holdout_prob[cross_room_holdout], labels=[0, 1],
+    ))
     coefficients = fit(positions, observed, len(stands), params.shrinkage)
     partners = defaultdict(set)
     for left, right in pairs:
@@ -108,13 +143,22 @@ def evaluate(rows, params):
             "decisions_count": comparisons[stand], "review": bool(len(partners[stand]) < 3 or comparisons[stand] < 5),
         })
     records.sort(key=lambda row: (-row["repair_priority_probability"], row["id"]))
+    train_pair_ids = sorted({groups[pos] for pos in train})
+    holdout_pair_ids = sorted({groups[pos] for pos in holdout})
+    cross_room_holdout_ids = sorted(set(holdout_pair_ids) & cross_room)
     return {
         "metrics": {"holdout_pair_log_loss": number(log_loss(observed[holdout], holdout_prob, labels=[0, 1])),
+                    "cross_room_holdout_pair_log_loss": cross_room_log_loss,
                     "holdout_half_probability_loss": number(-np.log(0.5)),
                     "holdout_pair_accuracy": number(np.mean((holdout_prob > .5) == observed[holdout]))},
-        "diagnostics": {"fit_unordered_pairs": len({groups[pos] for pos in train}),
-                        "holdout_unordered_pairs": len({groups[pos] for pos in holdout}),
+        "diagnostics": {"fit_unordered_pairs": len(train_pair_ids),
+                        "holdout_unordered_pairs": len(holdout_pair_ids),
                         "holdout_decisions": len(holdout), "ranked_stands": len(stands),
-                        "centered_score_shrinkage": params.shrinkage},
+                        "centered_score_shrinkage": params.shrinkage,
+                        "training_graph_connected": True,
+                        "cross_room_holdout_pairs": len(cross_room_holdout_ids),
+                        "training_pair_ids": train_pair_ids,
+                        "holdout_pair_ids": holdout_pair_ids,
+                        "cross_room_holdout_pair_ids": cross_room_holdout_ids},
         "records": records,
     }

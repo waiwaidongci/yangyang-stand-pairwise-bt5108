@@ -28,7 +28,7 @@ curl --fail http://127.0.0.1:18308/api/workflow
 2. 值班员通过 `GET /api/music-stand-priority-pairs` 定位 `huisheng-stand-comparisons-S12.csv`。自有批次通过 `POST /api/music-stand-priority-pairs` 以名称和 JSON 行导入。
 3. 通过 `POST /api/runs` 提交 `dataset_id` 及可选 `parameters`。重复请求复用 `Idempotency-Key`。
 4. 运行从 `queued` 进入 `running`，最终保存 `succeeded` 或 `failed`。使用 `GET /api/runs/{id}` 获取结果。该结果的 `handoff.review_ids` 列出待复核项。
-5. 审核员检查 Bradley–Terry 成对优先级模型 指标 `holdout_pair_log_loss`。门槛为 ≤ 0.66，低质量输出只能拒绝。
+5. 审核员检查 Bradley–Terry 成对优先级模型 指标 `holdout_pair_log_loss` 与跨房 `cross_room_holdout_pair_log_loss`。两者门槛均为 ≤ 0.66，且训练图连通、复验集保留跨房对；低质量输出只能拒绝。
 6. 审核员向 `PUT /api/runs/{id}/review` 写入 `approve` 或 `reject` 及说明。
 7. 下游从 `GET /api/runs/{id}/release` 取带输入 SHA-256 的发布清单，并从同前缀的 `release.csv` 获取观测级或特征级交付。
 
@@ -51,7 +51,11 @@ curl --fail http://127.0.0.1:18308/api/auth/login \
 
 志愿者从 `huisheng-stand-comparisons-S12.csv` 录入 12 件谱架的两两实物判断。同一谱架的声部、排练倒计时须一致；对比两端须是不同谱架，至少有十二种配对，并让比较图连通。历史可含同一对谱架的不同志愿者判断，顺序反转时概率也反转。
 
-Bradley–Terry 用两个谱架的系数差经 Logistic 链接得到先修概率。以全部系数均值为零中心化，并加入 L2 收缩避免全胜或全负项目的无限估计。以无序谱架对分组留出，保证同一对的正、反判断归到同一侧评估，训练部分保持图连通。发布的单件概率以中心化的参考谱架为比较对象。少于三个对比伙伴或五次判断的谱架单列复比，示例中 `stand-12` 属于此类。
+Bradley–Terry 用两个谱架的系数差经 Logistic 链接得到先修概率。以全部系数均值为零中心化，并加入 L2 收缩避免全胜或全负项目的无限估计。以无序谱架对分组留出，保证同一对的正、反判断归到同一侧评估，训练部分保持图连通。被抽中却会切断训练图的切分作废，改从尚未开比的预约中重抽，且确认后的复验集必须保留至少一对跨声部（跨排练房）对；找不到满足条件的切分时运行失败。发布的单件概率以中心化的参考谱架为比较对象。少于三个对比伙伴或五次判断的谱架单列复比，示例中 `stand-12` 属于此类。
+
+### 签发门槛与对侧回读
+
+签发（审核 `approve` 与发布清单）同时要求：训练比较图连通、复验集含跨声部对，且整体 `holdout_pair_log_loss` 与跨房 `cross_room_holdout_pair_log_loss` 均不超过原门槛 0.66。运行报告的 `handoff` 与 `GET /api/runs/{id}/release` 回读当次实际使用的无序对清单：`training_pair_ids`（训练侧）、`holdout_pair_ids`（复验侧）与 `cross_room_holdout_pair_ids`（跨房复验对），两侧互不重叠且覆盖全部无序对。切分由固定随机种子驱动，重试或重新提交不会改换已确认的对用途。
 
 设备管理员审批后以当班维修位数 `capacity` 获取清单。各声部内部按模型优先级和排练临近程度排序，按声部轮流放出工单，避免单个声部占满席位。容量为五时，若各声部有货，前四席应覆盖四声部；零席仍回传待修和待复比编号。
 
